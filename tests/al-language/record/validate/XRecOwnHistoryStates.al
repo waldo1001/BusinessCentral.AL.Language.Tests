@@ -8,7 +8,8 @@
 //   procedure it calls read after Validate(Field, Value), for the three field kinds of XRecRouteMatrix (a table extension field
 //   without OnValidate trigger, one with its own OnValidate trigger, a base field without trigger), on a record whose own history is
 //   one Insert that other writes surround:
-//   - (a) Insert into an empty table, then a write to another table (Insert, Modify; database and temporary records);
+//   - (a) Insert into an empty table, then a write to another table (database record: an Insert or a Modify of the other
+//     table; temporary record: an Insert into a database table or into another temporary table);
 //   - (b) Insert after a row another variable inserted, committed and not committed;
 //   - (c) DeleteAll of a table with rows, then Insert (database: rows of the variable itself, rows committed by another variable;
 //     temporary);
