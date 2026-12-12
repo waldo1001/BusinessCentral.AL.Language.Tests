@@ -1,9 +1,9 @@
 // BC Documentation: https://learn.microsoft.com/en-us/dynamics365/business-central/dev-itpro/developer/methods-auto/record/record-validate-method
 // Scope: in-scope
-// Fixtures used: none; own objects 81830..81837 (XRS Own Row, XRS Own Row Ext, XRS Own Log, XRS Own Subs, XRS Own Subs Single,
-//   XRS Own Other, XRS Own Help, XRS Own Tests)
+// Fixtures used: Probe Observer (codeunit 69160); own objects 81830..81837 (XRS Own Row, XRS Own Row Ext, XRS Own Log, XRS Own Subs,
+//   XRS Own Subs Single, XRS Own Other, XRS Own Help, XRS Own Tests)
 // local object: the cells commit, and the table extension fields, their subscribers and the table procedure that read xRec are under
-//   test.
+//   test. The shape is a record whose only own write is one Insert, with other writes before or after it, validated once.
 // Probe (al-runner issue 6924, follow-up 10733 of runner PR 10433): the xRec an OnAfterValidateEvent subscriber and the table
 //   procedure it calls read after Validate(Field, Value), for the three field kinds of XRecRouteMatrix (a table extension field
 //   without OnValidate trigger, one with its own OnValidate trigger, a base field without trigger), on a record whose own history is
@@ -15,9 +15,14 @@
 //   - neighbors: a row inserted and deleted before the Insert (database and temporary); a variable never read or written over an
 //     empty table, a table with another row, and a table with a row at its key.
 //   The controls are the Insert into an empty table, database and temporary. Every cell assigns Name := 'mid' after the state and
-//   then validates one field. Each cell logs 'A' the subscriber and 'X' the table procedure as x=<xRec> r=<Rec>, a record as
+//   then validates one field. Each cell observes, per reader ('A' the subscriber, 'X' the table procedure it calls), xRec and Rec as
 //   Val/Name/Plain/"Ext Plain"/"Ext Trig" (Code fields read upper case).
-// Facts: see the Expect lines.
+// Result (BC 27.5, 28.5 and 29.0 identical, all 48 cells): in every state the subscriber and the table procedure read xRec = the
+//   record as it was just before the Validate (Val V0, Name mid, the validated field still at its old value), and Rec = the same
+//   record with the new value. No state of (a), (b), (c) or the neighbors changes it: a write to another table, a committed or
+//   uncommitted row of another variable, a DeleteAll before the Insert, a deleted neighbor row, and a variable never read or written
+//   (even over a stored row at its key with other values) all give xRec = the variable's own buffer at the call.
+// Not measured: a Commit between the Insert and the Validate; a Modify of the record itself before the Validate.
 // BC versions: 27.5, 28.5, 29.0
 table 81830 "XRS Own Row"
 {
@@ -130,9 +135,6 @@ table 81835 "XRS Own Other"
 
 codeunit 81836 "XRS Own Help"
 {
-    var
-        Log: Codeunit "XRS Own Log";
-
     // Empties both database tables.
     procedure Clean()
     var
@@ -166,12 +168,6 @@ codeunit 81836 "XRS Own Help"
         R."Ext Plain" := 'e9';
         R."Ext Trig" := 't9';
     end;
-
-    procedure Expect(Want: Text)
-    begin
-        if Log.Value() <> Want then
-            Error('xRec read %1, expected %2', Log.Value(), Want);
-    end;
 }
 
 codeunit 81837 "XRS Own Tests"
@@ -195,11 +191,28 @@ codeunit 81837 "XRS Own Tests"
         end;
     end;
 
+    // Turns the log 'A x=<xRec> r=<Rec>;X x=<xRec> r=<Rec>;' into observations A xRec, A Rec, X xRec, X Rec in the order logged.
+    local procedure ObserveLog(var Observer: Codeunit "Probe Observer")
+    var
+        Entry: Text;
+        Entries: List of [Text];
+        Parts: List of [Text];
+    begin
+        Entries := Log.Value().Split(';');
+        foreach Entry in Entries do
+            if Entry <> '' then begin
+                Parts := Entry.Split(' ');
+                Observer.Observe(Parts.Get(1) + ' xRec', CopyStr(Parts.Get(2), 3));
+                Observer.Observe(Parts.Get(1) + ' Rec', CopyStr(Parts.Get(3), 3));
+            end;
+    end;
+
     // control: Insert into an empty table, then Validate.
 
     [Test]
     procedure Db_ExtPlain_InsertIntoEmpty()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
     begin
         H.Clean();
@@ -208,12 +221,18 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 1);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E1/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E1/T0');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Db_ExtTrig_InsertIntoEmpty()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
     begin
         H.Clean();
@@ -222,12 +241,18 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 2);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E0/T1');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E0/T1');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Db_Plain_InsertIntoEmpty()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
     begin
         H.Clean();
@@ -236,7 +261,12 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 3);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P1/E0/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P1/E0/T0');
+        Observer.Verify();
     end;
 
     // (a) Insert into an empty table, then an Insert into another (database) table, then Validate.
@@ -244,6 +274,7 @@ codeunit 81837 "XRS Own Tests"
     [Test]
     procedure Db_ExtPlain_InsertThenOtherTableWrite()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         O: Record "XRS Own Other";
     begin
@@ -255,12 +286,18 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 1);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E1/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E1/T0');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Db_ExtTrig_InsertThenOtherTableWrite()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         O: Record "XRS Own Other";
     begin
@@ -272,12 +309,18 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 2);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E0/T1');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E0/T1');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Db_Plain_InsertThenOtherTableWrite()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         O: Record "XRS Own Other";
     begin
@@ -289,7 +332,12 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 3);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P1/E0/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P1/E0/T0');
+        Observer.Verify();
     end;
 
     // (a) Insert into an empty table, then a Modify of a row of another table, then Validate.
@@ -297,6 +345,7 @@ codeunit 81837 "XRS Own Tests"
     [Test]
     procedure Db_ExtPlain_InsertThenOtherTableModify()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         O: Record "XRS Own Other";
     begin
@@ -310,12 +359,18 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 1);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E1/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E1/T0');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Db_ExtTrig_InsertThenOtherTableModify()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         O: Record "XRS Own Other";
     begin
@@ -329,12 +384,18 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 2);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E0/T1');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E0/T1');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Db_Plain_InsertThenOtherTableModify()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         O: Record "XRS Own Other";
     begin
@@ -348,7 +409,12 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 3);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P1/E0/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P1/E0/T0');
+        Observer.Verify();
     end;
 
     // (b) another variable inserted row C and it was committed, then Insert of row A.
@@ -356,6 +422,7 @@ codeunit 81837 "XRS Own Tests"
     [Test]
     procedure Db_ExtPlain_InsertAfterCommittedRow()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         C: Record "XRS Own Row";
     begin
@@ -368,12 +435,18 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 1);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E1/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E1/T0');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Db_ExtTrig_InsertAfterCommittedRow()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         C: Record "XRS Own Row";
     begin
@@ -386,12 +459,18 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 2);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E0/T1');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E0/T1');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Db_Plain_InsertAfterCommittedRow()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         C: Record "XRS Own Row";
     begin
@@ -404,7 +483,12 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 3);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P1/E0/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P1/E0/T0');
+        Observer.Verify();
     end;
 
     // (b) neighbor: another variable inserted row C in the same transaction, then Insert of row A.
@@ -412,6 +496,7 @@ codeunit 81837 "XRS Own Tests"
     [Test]
     procedure Db_ExtPlain_InsertAfterUncommittedRow()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         C: Record "XRS Own Row";
     begin
@@ -423,12 +508,18 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 1);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E1/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E1/T0');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Db_ExtTrig_InsertAfterUncommittedRow()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         C: Record "XRS Own Row";
     begin
@@ -440,12 +531,18 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 2);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E0/T1');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E0/T1');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Db_Plain_InsertAfterUncommittedRow()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         C: Record "XRS Own Row";
     begin
@@ -457,7 +554,12 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 3);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P1/E0/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P1/E0/T0');
+        Observer.Verify();
     end;
 
     // another variable inserted row C and deleted it, then Insert of row A into the empty table.
@@ -465,6 +567,7 @@ codeunit 81837 "XRS Own Tests"
     [Test]
     procedure Db_ExtPlain_InsertAfterOtherRowInsertedAndDeleted()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         C: Record "XRS Own Row";
     begin
@@ -477,12 +580,18 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 1);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E1/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E1/T0');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Db_ExtTrig_InsertAfterOtherRowInsertedAndDeleted()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         C: Record "XRS Own Row";
     begin
@@ -495,12 +604,18 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 2);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E0/T1');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E0/T1');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Db_Plain_InsertAfterOtherRowInsertedAndDeleted()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         C: Record "XRS Own Row";
     begin
@@ -513,7 +628,12 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 3);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P1/E0/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P1/E0/T0');
+        Observer.Verify();
     end;
 
     // (c) database: the variable inserted row C, DeleteAll, then Insert of row A.
@@ -521,6 +641,7 @@ codeunit 81837 "XRS Own Tests"
     [Test]
     procedure Db_ExtPlain_DeleteAllWithRowsThenInsert()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
     begin
         H.Clean();
@@ -532,12 +653,18 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 1);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E1/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E1/T0');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Db_ExtTrig_DeleteAllWithRowsThenInsert()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
     begin
         H.Clean();
@@ -549,12 +676,18 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 2);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E0/T1');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E0/T1');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Db_Plain_DeleteAllWithRowsThenInsert()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
     begin
         H.Clean();
@@ -566,7 +699,12 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 3);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P1/E0/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P1/E0/T0');
+        Observer.Verify();
     end;
 
     // (c) database: rows C and D committed by another variable, DeleteAll on the variable, then Insert of row A.
@@ -574,6 +712,7 @@ codeunit 81837 "XRS Own Tests"
     [Test]
     procedure Db_ExtPlain_DeleteAllOfCommittedRowsThenInsert()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         C: Record "XRS Own Row";
     begin
@@ -589,12 +728,18 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 1);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E1/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E1/T0');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Db_ExtTrig_DeleteAllOfCommittedRowsThenInsert()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         C: Record "XRS Own Row";
     begin
@@ -610,12 +755,18 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 2);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E0/T1');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E0/T1');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Db_Plain_DeleteAllOfCommittedRowsThenInsert()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         C: Record "XRS Own Row";
     begin
@@ -631,7 +782,12 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 3);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P1/E0/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P1/E0/T0');
+        Observer.Verify();
     end;
 
     // control: temporary, Insert into the empty table, then Validate.
@@ -639,6 +795,7 @@ codeunit 81837 "XRS Own Tests"
     [Test]
     procedure Tmp_ExtPlain_InsertIntoEmpty()
     var
+        Observer: Codeunit "Probe Observer";
         T: Record "XRS Own Row" temporary;
     begin
         H.Fill(T, 'A');
@@ -646,12 +803,18 @@ codeunit 81837 "XRS Own Tests"
         T.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(T, 1);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E1/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E1/T0');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Tmp_ExtTrig_InsertIntoEmpty()
     var
+        Observer: Codeunit "Probe Observer";
         T: Record "XRS Own Row" temporary;
     begin
         H.Fill(T, 'A');
@@ -659,12 +822,18 @@ codeunit 81837 "XRS Own Tests"
         T.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(T, 2);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E0/T1');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E0/T1');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Tmp_Plain_InsertIntoEmpty()
     var
+        Observer: Codeunit "Probe Observer";
         T: Record "XRS Own Row" temporary;
     begin
         H.Fill(T, 'A');
@@ -672,7 +841,12 @@ codeunit 81837 "XRS Own Tests"
         T.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(T, 3);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P1/E0/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P1/E0/T0');
+        Observer.Verify();
     end;
 
     // (a) temporary: Insert, then an Insert into a database table, then Validate.
@@ -680,6 +854,7 @@ codeunit 81837 "XRS Own Tests"
     [Test]
     procedure Tmp_ExtPlain_InsertThenDatabaseWrite()
     var
+        Observer: Codeunit "Probe Observer";
         T: Record "XRS Own Row" temporary;
         O: Record "XRS Own Other";
     begin
@@ -691,12 +866,18 @@ codeunit 81837 "XRS Own Tests"
         T.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(T, 1);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E1/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E1/T0');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Tmp_ExtTrig_InsertThenDatabaseWrite()
     var
+        Observer: Codeunit "Probe Observer";
         T: Record "XRS Own Row" temporary;
         O: Record "XRS Own Other";
     begin
@@ -708,12 +889,18 @@ codeunit 81837 "XRS Own Tests"
         T.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(T, 2);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E0/T1');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E0/T1');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Tmp_Plain_InsertThenDatabaseWrite()
     var
+        Observer: Codeunit "Probe Observer";
         T: Record "XRS Own Row" temporary;
         O: Record "XRS Own Other";
     begin
@@ -725,7 +912,12 @@ codeunit 81837 "XRS Own Tests"
         T.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(T, 3);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P1/E0/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P1/E0/T0');
+        Observer.Verify();
     end;
 
     // (a) temporary: Insert, then an Insert into another temporary table, then Validate.
@@ -733,6 +925,7 @@ codeunit 81837 "XRS Own Tests"
     [Test]
     procedure Tmp_ExtPlain_InsertThenOtherTemporaryWrite()
     var
+        Observer: Codeunit "Probe Observer";
         T: Record "XRS Own Row" temporary;
         TmpO: Record "XRS Own Other" temporary;
     begin
@@ -743,12 +936,18 @@ codeunit 81837 "XRS Own Tests"
         T.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(T, 1);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E1/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E1/T0');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Tmp_ExtTrig_InsertThenOtherTemporaryWrite()
     var
+        Observer: Codeunit "Probe Observer";
         T: Record "XRS Own Row" temporary;
         TmpO: Record "XRS Own Other" temporary;
     begin
@@ -759,12 +958,18 @@ codeunit 81837 "XRS Own Tests"
         T.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(T, 2);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E0/T1');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E0/T1');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Tmp_Plain_InsertThenOtherTemporaryWrite()
     var
+        Observer: Codeunit "Probe Observer";
         T: Record "XRS Own Row" temporary;
         TmpO: Record "XRS Own Other" temporary;
     begin
@@ -775,7 +980,12 @@ codeunit 81837 "XRS Own Tests"
         T.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(T, 3);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P1/E0/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P1/E0/T0');
+        Observer.Verify();
     end;
 
     // temporary: row C inserted and deleted, then Insert of row A into the empty table.
@@ -783,6 +993,7 @@ codeunit 81837 "XRS Own Tests"
     [Test]
     procedure Tmp_ExtPlain_InsertAfterOwnRowInsertedAndDeleted()
     var
+        Observer: Codeunit "Probe Observer";
         T: Record "XRS Own Row" temporary;
     begin
         H.Fill(T, 'C');
@@ -793,12 +1004,18 @@ codeunit 81837 "XRS Own Tests"
         T.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(T, 1);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E1/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E1/T0');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Tmp_ExtTrig_InsertAfterOwnRowInsertedAndDeleted()
     var
+        Observer: Codeunit "Probe Observer";
         T: Record "XRS Own Row" temporary;
     begin
         H.Fill(T, 'C');
@@ -809,12 +1026,18 @@ codeunit 81837 "XRS Own Tests"
         T.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(T, 2);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E0/T1');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E0/T1');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Tmp_Plain_InsertAfterOwnRowInsertedAndDeleted()
     var
+        Observer: Codeunit "Probe Observer";
         T: Record "XRS Own Row" temporary;
     begin
         H.Fill(T, 'C');
@@ -825,7 +1048,12 @@ codeunit 81837 "XRS Own Tests"
         T.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(T, 3);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P1/E0/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P1/E0/T0');
+        Observer.Verify();
     end;
 
     // (c) temporary: rows C and D, DeleteAll, then Insert of row A.
@@ -833,6 +1061,7 @@ codeunit 81837 "XRS Own Tests"
     [Test]
     procedure Tmp_ExtPlain_DeleteAllWithRowsThenInsert()
     var
+        Observer: Codeunit "Probe Observer";
         T: Record "XRS Own Row" temporary;
     begin
         H.Fill(T, 'C');
@@ -845,12 +1074,18 @@ codeunit 81837 "XRS Own Tests"
         T.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(T, 1);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E1/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E1/T0');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Tmp_ExtTrig_DeleteAllWithRowsThenInsert()
     var
+        Observer: Codeunit "Probe Observer";
         T: Record "XRS Own Row" temporary;
     begin
         H.Fill(T, 'C');
@@ -863,12 +1098,18 @@ codeunit 81837 "XRS Own Tests"
         T.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(T, 2);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E0/T1');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E0/T1');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Tmp_Plain_DeleteAllWithRowsThenInsert()
     var
+        Observer: Codeunit "Probe Observer";
         T: Record "XRS Own Row" temporary;
     begin
         H.Fill(T, 'C');
@@ -881,7 +1122,12 @@ codeunit 81837 "XRS Own Tests"
         T.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(T, 3);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P1/E0/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P1/E0/T0');
+        Observer.Verify();
     end;
 
     // never read or written variable, the table is empty.
@@ -889,6 +1135,7 @@ codeunit 81837 "XRS Own Tests"
     [Test]
     procedure Fresh_ExtPlain_EmptyTable()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
     begin
         H.Clean();
@@ -896,12 +1143,18 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 1);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E1/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E1/T0');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Fresh_ExtTrig_EmptyTable()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
     begin
         H.Clean();
@@ -909,12 +1162,18 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 2);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E0/T1');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E0/T1');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Fresh_Plain_EmptyTable()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
     begin
         H.Clean();
@@ -922,7 +1181,12 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 3);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P1/E0/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P1/E0/T0');
+        Observer.Verify();
     end;
 
     // never read or written variable, the table holds row C.
@@ -930,6 +1194,7 @@ codeunit 81837 "XRS Own Tests"
     [Test]
     procedure Fresh_ExtPlain_TableWithOtherRow()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         C: Record "XRS Own Row";
     begin
@@ -940,12 +1205,18 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 1);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E1/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E1/T0');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Fresh_ExtTrig_TableWithOtherRow()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         C: Record "XRS Own Row";
     begin
@@ -956,12 +1227,18 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 2);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E0/T1');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E0/T1');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Fresh_Plain_TableWithOtherRow()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         C: Record "XRS Own Row";
     begin
@@ -972,7 +1249,12 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 3);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P1/E0/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P1/E0/T0');
+        Observer.Verify();
     end;
 
     // never read or written variable, the table holds a row at its key A with other values (v9/n9/p9/e9/t9).
@@ -980,6 +1262,7 @@ codeunit 81837 "XRS Own Tests"
     [Test]
     procedure Fresh_ExtPlain_TableWithRowAtItsKey()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         C: Record "XRS Own Row";
     begin
@@ -990,12 +1273,18 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 1);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E1/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E1/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E1/T0');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Fresh_ExtTrig_TableWithRowAtItsKey()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         C: Record "XRS Own Row";
     begin
@@ -1006,12 +1295,18 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 2);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;X x=V0/mid/P0/E0/T0 r=V0/mid/P0/E0/T1;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P0/E0/T1');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P0/E0/T1');
+        Observer.Verify();
     end;
 
     [Test]
     procedure Fresh_Plain_TableWithRowAtItsKey()
     var
+        Observer: Codeunit "Probe Observer";
         R: Record "XRS Own Row";
         C: Record "XRS Own Row";
     begin
@@ -1022,6 +1317,11 @@ codeunit 81837 "XRS Own Tests"
         R.Name := 'mid';
         Log.Reset();
         ValidateTwoArguments(R, 3);
-        H.Expect('A x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;X x=V0/mid/P0/E0/T0 r=V0/mid/P1/E0/T0;');
+        ObserveLog(Observer);
+        Observer.Expect('A xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('A Rec', 'V0/mid/P1/E0/T0');
+        Observer.Expect('X xRec', 'V0/mid/P0/E0/T0');
+        Observer.Expect('X Rec', 'V0/mid/P1/E0/T0');
+        Observer.Verify();
     end;
 }
